@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Pipe Band Score — Vertical Slice</title>
+<script src="https://cdn.jsdelivr.net/npm/vexflow@5.0.0/build/cjs/vexflow.js"></script>
+<style>
+  :root {
+    --paper: #f6f1e4;
+    --paper-edge: #e7dfc9;
+    --ink: #23241f;
+    --ink-soft: #5b5a4e;
+    --mark: #a3342f;      /* proofreader's red — for cursor / active state */
+    --mark-soft: #a3342f22;
+    --rule: #d8d0b8;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: #2b2a25;
+    font-family: 'Iowan Old Style', 'Georgia', 'Times New Roman', serif;
+    color: var(--ink);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 32px 16px 64px;
+  }
+  h1 {
+    color: #ece6d6;
+    font-weight: 500;
+    font-size: 15px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    margin: 0 0 4px;
+  }
+  .subtitle {
+    color: #9c977f;
+    font-size: 12.5px;
+    margin: 0 0 28px;
+    font-family: 'SFMono-Regular', Consolas, monospace;
+    letter-spacing: 0.02em;
+  }
+  .sheet {
+    background: var(--paper);
+    border: 1px solid var(--paper-edge);
+    box-shadow: 0 18px 40px -12px rgba(0,0,0,0.55), 0 2px 0 rgba(0,0,0,0.15);
+    width: min(920px, 94vw);
+    padding: 28px 30px 22px;
+  }
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 18px;
+    padding-bottom: 16px;
+    margin-bottom: 20px;
+    border-bottom: 1px solid var(--rule);
+    font-family: 'SFMono-Regular', Consolas, monospace;
+    font-size: 12px;
+    color: var(--ink-soft);
+  }
+  .toolbar kbd {
+    background: #efe9d8;
+    border: 1px solid #d6cdb0;
+    border-bottom-width: 2px;
+    border-radius: 3px;
+    padding: 1px 6px;
+    font-size: 11px;
+    color: var(--ink);
+    margin-right: 3px;
+  }
+  #score-wrap {
+    position: relative;
+    overflow-x: auto;
+  }
+  #hit-layer {
+    position: absolute;
+    top: 0;
+    left: 0;
+    pointer-events: none;
+  }
+  .hit {
+    position: absolute;
+    pointer-events: auto;
+    cursor: pointer;
+  }
+  .hit.cursor {
+    background: var(--mark-soft);
+    outline: 1.5px solid var(--mark);
+  }
+  .status {
+    margin-top: 18px;
+    padding-top: 14px;
+    border-top: 1px solid var(--rule);
+    font-family: 'SFMono-Regular', Consolas, monospace;
+    font-size: 11.5px;
+    color: var(--ink-soft);
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .status .mark { color: var(--mark); font-weight: 600; }
+  #error {
+    display: none;
+    margin-top: 16px;
+    padding: 10px 14px;
+    background: #a3342f14;
+    border: 1px solid #a3342f55;
+    color: var(--mark);
+    font-family: 'SFMono-Regular', Consolas, monospace;
+    font-size: 12px;
+    white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+
+  <h1>Pipe Band Score — Vertical Slice</h1>
+  <p class="subtitle">one track · snare · insert mode · command-based undo/redo</p>
+
+  <div class="sheet">
+    <div class="toolbar">
+      <span><kbd>&larr;</kbd><kbd>&rarr;</kbd> move cursor</span>
+      <span><kbd>R</kbd> right hand</span>
+      <span><kbd>L</kbd> left hand</span>
+      <span><kbd>X</kbd> / <kbd>Backspace</kbd> rest</span>
+      <span><kbd>1</kbd> whole <kbd>2</kbd> half <kbd>4</kbd> quarter <kbd>8</kbd> 8th <kbd>6</kbd> 16th</span>
+      <span><kbd>.</kbd> dot</span>
+      <span><kbd>&#8984;Z</kbd> undo</span>
+      <span><kbd>&#8984;&#8679;Z</kbd> redo</span>
+    </div>
+
+    <div id="score-wrap">
+      <div id="output"></div>
+      <div id="hit-layer"></div>
+    </div>
+
+    <div class="status">
+      <span>cursor: measure <span id="stMeasure" class="mark">1</span>, position <span id="stBeat" class="mark">1</span></span>
+      <span>armed: <span id="stArmed" class="mark">quarter</span></span>
+      <span>undo stack: <span id="stUndo">0</span> &nbsp; redo stack: <span id="stRedo">0</span></span>
+    </div>
+
+    <div id="error"></div>
+  </div>
+
+<script>
+(function () {
+  "use strict";
+
+  // ---------------------------------------------------------------
+  // Domain model — deliberately minimal for this slice:
+  //   - one Tune, one Track (snare), fixed 4/4
+  //   - Event = { kind: 'note' | 'rest', hand: 'R' | 'L' | null, duration }
+  //     duration is in beats (quarter note = 1), matching the design doc's
+  //     "a measure's events must always sum to its time signature" rule.
+  //   - No embellishments, rolls, or annotations yet. Those all attach to
+  //     this same Event shape later; this slice proves the
+  //     insert -> command -> resolve -> layout -> render loop, now with
+  //     variable duration and beaming.
+  // ---------------------------------------------------------------
+
+  const MEASURES = 16;
+  const BEATS_PER_MEASURE = 4;
+  const MEASURES_PER_LINE = 4;
+  const MIN_UNIT = 0.25; // smallest supported note: a 16th
+  const EPS = 1e-6;
+
+  // Every duration representable as a single VexFlow glyph, largest first.
+  // Both the armed-duration keys and the leftover-rest decomposer draw from
+  // this same table, so a split/merge can never produce a beats value that
+  // doesn't map cleanly back to a glyph.
+  const DURATION_UNITS = [
+    { beats: 4,     base: "w",  dots: 0 },
+    { beats: 3,     base: "h",  dots: 1 },
+    { beats: 2,     base: "h",  dots: 0 },
+    { beats: 1.5,   base: "q",  dots: 1 },
+    { beats: 1,     base: "q",  dots: 0 },
+    { beats: 0.75,  base: "8",  dots: 1 },
+    { beats: 0.5,   base: "8",  dots: 0 },
+    { beats: 0.375, base: "16", dots: 1 },
+    { beats: 0.25,  base: "16", dots: 0 },
+  ];
+
+  function snapToGrid(beats) {
+    return Math.round(beats / MIN_UNIT) * MIN_UNIT;
+  }
+
+  // Greedy largest-first decomposition. Works exactly for any beats value
+  // built out of MIN_UNIT-aligned pieces (which is everything this app ever
+  // produces), since DURATION_UNITS already covers every dotted/undotted
+  // combination down to a 16th.
+  function decomposeDuration(beats) {
+    const out = [];
+    let remaining = snapToGrid(beats);
+    for (const unit of DURATION_UNITS) {
+      while (remaining >= unit.beats - EPS) {
+        out.push(unit);
+        remaining = snapToGrid(remaining - unit.beats);
+      }
+    }
+    return out;
+  }
+
+  function beatsToVex(beats) {
+    const unit = DURATION_UNITS.find((u) => Math.abs(u.beats - beats) < EPS);
+    if (!unit) throw new Error(`Unrepresentable duration: ${beats} beats`);
+    return unit;
+  }
+
+  function makeWholeMeasureRest() {
+    return { kind: "rest", hand: null, duration: BEATS_PER_MEASURE };
+  }
+
+  const track = {
+    measures: Array.from({ length: MEASURES }, () => [makeWholeMeasureRest()]),
+  };
+
+  const cursor = { measure: 0, eventIndex: 0 };
+
+  // ---------------------------------------------------------------
+  // Armed duration — Sibelius-style: press a duration key to arm it,
+  // subsequent note/rest entries use it until changed.
+  // ---------------------------------------------------------------
+
+  const DURATION_KEYS = {
+    "1": { beats: 4, base: "w" },
+    "2": { beats: 2, base: "h" },
+    "4": { beats: 1, base: "q" },
+    "8": { beats: 0.5, base: "8" },
+    "6": { beats: 0.25, base: "16" },
+  };
+
+  let armed = { base: "q", dots: 0, beats: 1 }; // default: quarter
+
+  function setArmedBase(key) {
+    const d = DURATION_KEYS[key];
+    if (!d) return;
+    armed = { base: d.base, dots: 0, beats: d.beats };
+    updateStatus();
+  }
+
+  function toggleDot() {
+    armed = armed.dots
+      ? { ...armed, dots: 0, beats: snapToGrid(armed.beats / 1.5) }
+      : { ...armed, dots: 1, beats: snapToGrid(armed.beats * 1.5) };
+    updateStatus();
+  }
+
+  function armedLabel() {
+    const names = { w: "whole", h: "half", q: "quarter", "8": "8th", "16": "16th" };
+    return (names[armed.base] || armed.base) + (armed.dots ? " (dotted)" : "");
+  }
+
+  // ---------------------------------------------------------------
+  // Commands — command pattern per the design doc. Insert now covers a
+  // *range* of events, not just one slot: placing a note can split a
+  // leftover rest or merge across several following rests to make room,
+  // so the unit of undo/redo is "replace N old events with M new ones."
+  // ---------------------------------------------------------------
+
+  function makeReplaceRangeCommand(measureIndex, startIndex, deleteCount, newEvents) {
+    const oldEvents = track.measures[measureIndex].slice(startIndex, startIndex + deleteCount);
+    return {
+      describe: () => `Set measure ${measureIndex + 1} position ${startIndex + 1}`,
+      do() { track.measures[measureIndex].splice(startIndex, deleteCount, ...newEvents); },
+      undo() { track.measures[measureIndex].splice(startIndex, newEvents.length, ...oldEvents); },
+    };
+  }
+
+  // Figure out what range of existing events a new event of `duration`
+  // needs to consume at `index`, and what's left over. The event under the
+  // cursor is always consumed (that's "insert replaces," per the design
+  // doc); events *after* it are only consumed if more duration is needed
+  // AND they're rests — an insert must never silently eat an existing note.
+  // Returns null if there isn't enough contiguous rest space to fit.
+  function buildInsertion(events, index, newEvent) {
+    let available = events[index].duration;
+    let consumedCount = 1;
+    while (available + EPS < newEvent.duration) {
+      const next = events[index + consumedCount];
+      if (!next || next.kind !== "rest") return null;
+      available = snapToGrid(available + next.duration);
+      consumedCount++;
+    }
+    const remainder = snapToGrid(available - newEvent.duration);
+    const newEvents = [newEvent];
+    if (remainder > EPS) {
+      decomposeDuration(remainder).forEach((unit) =>
+        newEvents.push({ kind: "rest", hand: null, duration: unit.beats })
+      );
+    }
+    return { startIndex: index, deleteCount: consumedCount, newEvents };
+  }
+
+  const undoStack = [];
+  const redoStack = [];
+
+  function runCommand(cmd) {
+    cmd.do();
+    undoStack.push(cmd);
+    redoStack.length = 0;
+    afterMutation();
+  }
+
+  function undo() {
+    const cmd = undoStack.pop();
+    if (!cmd) return;
+    cmd.undo();
+    redoStack.push(cmd);
+    afterMutation();
+  }
+
+  function redo() {
+    const cmd = redoStack.pop();
+    if (!cmd) return;
+    cmd.do();
+    undoStack.push(cmd);
+    afterMutation();
+  }
+
+  function afterMutation() {
+    render();
+    updateStatus();
+  }
+
+  // ---------------------------------------------------------------
+  // Insert-mode actions
+  // ---------------------------------------------------------------
+
+  function setCursorEvent(kind, hand) {
+    const events = track.measures[cursor.measure];
+    const insertion = buildInsertion(events, cursor.eventIndex, {
+      kind,
+      hand,
+      duration: armed.beats,
+    });
+    if (!insertion) {
+      flashError(`Doesn't fit: ${armedLabel()} needs more room than the rest space here.`);
+      return;
+    }
+    const cmd = makeReplaceRangeCommand(
+      cursor.measure,
+      insertion.startIndex,
+      insertion.deleteCount,
+      insertion.newEvents
+    );
+    runCommand(cmd);
+    advanceCursorAfterInsert(cursor.measure, insertion.startIndex + 1);
+  }
+
+  function advanceCursorAfterInsert(measureIndex, newIndex) {
+    const events = track.measures[measureIndex];
+    if (newIndex >= events.length) {
+      if (measureIndex < MEASURES - 1) {
+        cursor.measure = measureIndex + 1;
+        cursor.eventIndex = 0;
+      } else {
+        cursor.measure = measureIndex;
+        cursor.eventIndex = events.length - 1;
+      }
+    } else {
+      cursor.measure = measureIndex;
+      cursor.eventIndex = newIndex;
+    }
+    updateStatus();
+    render();
+  }
+
+  // Event counts per measure vary and change as edits happen, so cursor
+  // motion is a step-walk across measures rather than fixed-slot math.
+  function moveCursor(delta) {
+    let m = cursor.measure;
+    let i = cursor.eventIndex;
+    while (delta > 0) {
+      if (i < track.measures[m].length - 1) { i++; }
+      else if (m < MEASURES - 1) { m++; i = 0; }
+      else break; // clamp at the very end
+      delta--;
+    }
+    while (delta < 0) {
+      if (i > 0) { i--; }
+      else if (m > 0) { m--; i = track.measures[m].length - 1; }
+      else break; // clamp at the very start
+      delta++;
+    }
+    cursor.measure = m;
+    cursor.eventIndex = i;
+    updateStatus();
+    render();
+  }
+
+  let errorTimer = null;
+  function flashError(message) {
+    const errorBox = document.getElementById("error");
+    errorBox.style.display = "block";
+    errorBox.textContent = message;
+    clearTimeout(errorTimer);
+    errorTimer = setTimeout(() => { errorBox.style.display = "none"; }, 2000);
+  }
+
+  function updateStatus() {
+    document.getElementById("stMeasure").textContent = cursor.measure + 1;
+    document.getElementById("stBeat").textContent = cursor.eventIndex + 1;
+    document.getElementById("stArmed").textContent = armedLabel();
+    document.getElementById("stUndo").textContent = undoStack.length;
+    document.getElementById("stRedo").textContent = redoStack.length;
+  }
+
+  // ---------------------------------------------------------------
+  // Resolve stage — trivial pass-through at this scope (no
+  // embellishments to resolve yet). Kept as a named step so the
+  // resolve/layout/render separation from the design doc is real,
+  // not just described.
+  // ---------------------------------------------------------------
+
+  function resolve() {
+    return track.measures; // already concrete; nothing to derive yet
+  }
+
+  // Hand -> VexFlow notehead position, using real treble-clef line/space
+  // values now (previous version guessed c/5 for the middle line, but
+  // b/4 is the actual middle line — that mismatch was the root cause of
+  // both the note misalignment and, most likely, part of the rest
+  // misalignment too, since b/4 for rests happened to already be right).
+  // R/L sit one space above/below the middle line; still a placeholder
+  // for the eventual custom glyph work, but now at least correctly
+  // anchored to the visible line.
+  const HAND_KEYS = { R: ["c/5"], L: ["a/4"] }; // no unison — not a real
+                                                  // snare use case, see doc
+
+  // ---------------------------------------------------------------
+  // Layout + render stage — VexFlow draws each measure as its own
+  // Stave/Voice, formatted independently. Multi-track justification
+  // (measure width = max across tracks) doesn't apply yet with one
+  // track, but the per-measure Stave/Voice split is the same shape
+  // that will carry forward.
+  // ---------------------------------------------------------------
+
+  function render() {
+    const errorBox = document.getElementById("error");
+    errorBox.style.display = "none";
+    errorBox.textContent = "";
+
+    try {
+      const { Renderer, Stave, StaveNote, Voice, Formatter, Beam, Dot } = VexFlow;
+
+      const output = document.getElementById("output");
+      output.innerHTML = "";
+      const hitLayer = document.getElementById("hit-layer");
+      hitLayer.innerHTML = "";
+
+      const measureWidth = 130;
+      const firstMeasureExtra = 40; // room for the time signature only — no clef glyph
+      const marginX = 10;
+      const lineHeight = 140; // generous vertical room per system — a note's
+      // full glyph+stem bounding box measured taller than the staff itself
+      // (VexFlow reserves space for modifiers/ledger context even when
+      // unused), so this is sized with margin rather than tight to the
+      // visible staff line.
+      const staveYInLine = 30; // stave's own y-offset within its line block
+      const numLines = Math.ceil(MEASURES / MEASURES_PER_LINE);
+      const lineContentWidth = firstMeasureExtra + measureWidth * MEASURES_PER_LINE;
+      const totalWidth = marginX * 2 + lineContentWidth;
+      const totalHeight = numLines * lineHeight + 40;
+
+      const renderer = new Renderer(output, Renderer.Backends.SVG);
+      renderer.resize(totalWidth, totalHeight);
+      const context = renderer.getContext();
+
+      const resolved = resolve();
+      const hitBoxes = []; // {x, y, w, h, measure, beat}
+
+      let x = marginX;
+      let lineIndex = 0;
+      resolved.forEach((measureEvents, mIdx) => {
+        const posInLine = mIdx % MEASURES_PER_LINE;
+        if (mIdx > 0 && posInLine === 0) {
+          lineIndex++;
+          x = marginX;
+        }
+        const staveY = staveYInLine + lineIndex * lineHeight;
+        const width = posInLine === 0 ? measureWidth + firstMeasureExtra : measureWidth;
+
+        const stave = new Stave(x, staveY, width);
+
+        // Keep all 5 conceptual lines' coordinate math intact (so
+        // standard treble-clef pitch positions stay correct and no
+        // stray ledger lines appear) — just don't draw 4 of them.
+        stave.setConfigForLines([
+          { visible: false },
+          { visible: false },
+          { visible: true },  // middle line only
+          { visible: false },
+          { visible: false },
+        ]);
+
+        if (mIdx === 0) {
+          stave.addTimeSignature("4/4"); // no clef: implied, not drawn
+        }
+        stave.setContext(context).draw();
+
+        const notes = measureEvents.map((ev) => {
+          const { base, dots } = beatsToVex(ev.duration);
+          const keys = ev.kind === "rest" ? ["b/4"] : HAND_KEYS[ev.hand] || ["b/4"];
+          const note = new StaveNote({ keys, duration: base + (ev.kind === "rest" ? "r" : "") });
+          if (dots) Dot.buildAndAttach([note], { all: true });
+          return note;
+        });
+
+        const voice = new Voice({ num_beats: BEATS_PER_MEASURE, beat_value: 4 });
+        voice.setStrict(false);
+        voice.addTickables(notes);
+
+        const availableWidth = stave.getNoteEndX() - stave.getNoteStartX();
+        new Formatter().joinVoices([voice]).format([voice], availableWidth);
+        voice.draw(context, stave);
+
+        // Auto-beam runs of 8th/16th notes, grouped per beat (quarter-note
+        // groups) — standard drumming convention, and VexFlow breaks a beam
+        // at rests by default so isolated eighths stay unbeamed.
+        const beams = Beam.generateBeams(notes, {
+          groups: [new VexFlow.Fraction(1, 4)],
+        });
+        beams.forEach((beam) => beam.setContext(context).draw());
+
+        // Center the hit box on the stave's actual rendered middle line
+        // (getYForLine(2)) rather than a guessed offset from the stave's
+        // y-constructor argument — those aren't the same coordinate, which
+        // was why the cursor box didn't line up with the staff visually.
+        // Box width comes from the midpoint to each neighbor rather than a
+        // fixed guess, since note width now varies a lot by duration.
+        const middleLineY = stave.getYForLine(2);
+        notes.forEach((note, eventIdx) => {
+          const noteX = note.getAbsoluteX();
+          const prevX = eventIdx > 0 ? notes[eventIdx - 1].getAbsoluteX() : stave.getNoteStartX();
+          const nextX =
+            eventIdx < notes.length - 1 ? notes[eventIdx + 1].getAbsoluteX() : stave.getNoteEndX();
+          const left = (prevX + noteX) / 2;
+          const right = (noteX + nextX) / 2;
+          hitBoxes.push({
+            x: left,
+            y: middleLineY - 45,
+            w: right - left,
+            h: 90,
+            measure: mIdx,
+            eventIndex: eventIdx,
+          });
+        });
+
+        x += width;
+      });
+
+      hitBoxes.forEach((box) => {
+        const div = document.createElement("div");
+        div.className = "hit";
+        if (box.measure === cursor.measure && box.eventIndex === cursor.eventIndex) {
+          div.className += " cursor";
+        }
+        div.style.left = box.x + "px";
+        div.style.top = box.y + "px";
+        div.style.width = box.w + "px";
+        div.style.height = box.h + "px";
+        div.addEventListener("click", () => {
+          cursor.measure = box.measure;
+          cursor.eventIndex = box.eventIndex;
+          updateStatus();
+          render();
+        });
+        hitLayer.appendChild(div);
+      });
+
+      hitLayer.style.width = totalWidth + "px";
+      hitLayer.style.height = totalHeight + "px";
+    } catch (err) {
+      errorBox.style.display = "block";
+      errorBox.textContent = "Render error:\n\n" + err.message;
+      console.error(err);
+    }
+  }
+
+  // ---------------------------------------------------------------
+  // Keyboard entry — insert mode only in this slice.
+  // ---------------------------------------------------------------
+
+  window.addEventListener("keydown", (e) => {
+    const key = e.key.toLowerCase();
+
+    if ((e.metaKey || e.ctrlKey) && key === "z" && e.shiftKey) {
+      e.preventDefault();
+      redo();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && key === "z") {
+      e.preventDefault();
+      undo();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && key === "y") {
+      e.preventDefault();
+      redo();
+      return;
+    }
+
+    if (e.key === "ArrowLeft") { e.preventDefault(); moveCursor(-1); return; }
+    if (e.key === "ArrowRight") { e.preventDefault(); moveCursor(1); return; }
+
+    if (DURATION_KEYS[key] && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault();
+      setArmedBase(key);
+      return;
+    }
+    if (key === ".") { e.preventDefault(); toggleDot(); return; }
+
+    if (key === "r") { e.preventDefault(); setCursorEvent("note", "R"); return; }
+    if (key === "l") { e.preventDefault(); setCursorEvent("note", "L"); return; }
+    if (key === "x" || e.key === "Backspace") {
+      e.preventDefault(); // Backspace defaults to browser back-navigation
+      setCursorEvent("rest", null);
+      return;
+    }
+  });
+
+  render();
+  updateStatus();
+})();
+</script>
+</body>
+</html>
